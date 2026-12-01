@@ -1,0 +1,238 @@
+"""Pruebas del canal «app» (una API de webhooks como n8n), sin red: el servidor se simula.
+
+    uv run python -m unittest discover -s pruebas
+"""
+import io
+import json
+import tempfile
+import unittest
+import urllib.request
+from pathlib import Path
+from unittest import mock
+
+from kumi import canales, nucleo
+from kumi.config import CFG
+
+CANAL = {"tipo": "app", "base": "https://n8n.ejemplo/webhook/kumi-tasks/", "clave": "clave-de-prueba"}
+
+
+class Respuesta(io.BytesIO):
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+
+class Servidor:
+    """Hace de n8n: guarda lo que le piden y contesta lo que toque según la ruta."""
+
+    def __init__(self, respuestas=None, eventos='{"ok": true, "id": "pagina-1"}', recogida='{"ok": true}'):
+        self.peticiones = []
+        self.cuerpos = {"respuestas": respuestas if respuestas is not None else "[]",
+                        "eventos": eventos, "respuestas/recogida": recogida}
+
+    def __call__(self, req: urllib.request.Request, timeout=None):
+        ruta = req.full_url.split("/kumi-tasks/", 1)[1]
+        cuerpo = json.loads(req.data) if req.data else None
+        self.peticiones.append({"ruta": ruta, "metodo": req.get_method(), "cuerpo": cuerpo,
+                                "clave": req.get_header("X-kumi-clave")})
+        return Respuesta(self.cuerpos[ruta].encode())
+
+    def de(self, ruta):
+        return [p for p in self.peticiones if p["ruta"] == ruta]
+
+
+class ConCanal(unittest.TestCase):
+    def setUp(self):
+        self.canales = mock.patch.object(CFG, "canales", {"escritorio": {}, "app": dict(CANAL)})
+        self.enrutado = mock.patch.object(CFG, "enrutado", {"aviso": ["escritorio"], "pr_humana": ["app"],
+                                                            "pregunta": ["app"], "cliente": []})
+        self.canales.start()
+        self.enrutado.start()
+        self.addCleanup(self.canales.stop)
+        self.addCleanup(self.enrutado.stop)
+
+    def servidor(self, **kw) -> Servidor:
+        s = Servidor(**kw)
+        p = mock.patch("urllib.request.urlopen", s)
+        p.start()
+        self.addCleanup(p.stop)
+        return s
+
+
+class Eventos(ConCanal):
+    def test_pr_humana_manda_el_evento_con_la_clave_y_sin_vacios(self):
+        s = self.servidor()
+        fallos = canales.avisar("pr_humana", "PR humana: revisa y aprueba", "- riesgo nivel 2", tarea="20261201-1-x",
+                                datos={"proyecto": "x", "rama": "kumi/20261201-1-x", "riesgo": "alto",
+                                       "diff": "diff --git a/f b/f", "enlace": None, "tareaNotion": ""})
+        self.assertEqual(fallos, [])
+        [p] = s.de("eventos")
+        self.assertEqual(p["metodo"], "POST")
+        self.assertEqual(p["clave"], "clave-de-prueba")
+        self.assertEqual(p["cuerpo"]["tipo"], "pr")
+        self.assertEqual(p["cuerpo"]["kumiId"], "20261201-1-x")
+        self.assertEqual(p["cuerpo"]["riesgo"], "alto")
+        self.assertEqual(p["cuerpo"]["diff"], "diff --git a/f b/f")
+        self.assertNotIn("enlace", p["cuerpo"])
+        self.assertNotIn("tareaNotion", p["cuerpo"])
+
+    def test_diff_enorme_se_recorta(self):
+        s = self.servidor()
+        canales.app(CANAL, "t", "r", tipo="pr_humana", tarea="a", datos={"diff": "x" * 300_000})
+        self.assertLess(len(s.de("eventos")[0]["cuerpo"]["diff"]), 191_000)
+
+    def test_los_avisos_normales_no_van_a_la_app(self):
+        s = self.servidor()
+        canales.app(CANAL, "Tarea parada", "…", tipo="aviso", tarea="a")
+        self.assertEqual(s.peticiones, [])
+
+    def test_cuerpo_vacio_es_un_fallo(self):
+        # n8n responde 200 vacío cuando el flujo se rompe a mitad (sin acceso a Notion).
+        self.servidor(eventos="")
+        fallos = canales.avisar("pr_humana", "t", "r", tarea="a")
+        self.assertEqual(len(fallos), 1)
+        self.assertIn("vacío", fallos[0])
+
+    def test_sin_ok_es_un_fallo(self):
+        self.servidor(eventos='{"error": "lo que sea"}')
+        self.assertEqual(len(canales.avisar("pregunta", "t", "r", tarea="a")), 1)
+
+    def test_terminada_va_por_aviso_si_no_tiene_enrutado(self):
+        self.assertEqual(canales.rutas("terminada"), ["escritorio"])
+        with mock.patch.object(CFG, "enrutado", {"aviso": ["escritorio"], "terminada": ["app", "escritorio"]}):
+            self.assertEqual(canales.rutas("terminada"), ["app", "escritorio"])
+
+    def test_abrir_pr_solo_si_un_canal_lo_pide(self):
+        self.assertFalse(canales.quiere_pr_github("pr_humana"))
+        CFG.canales["app"]["abrir_pr"] = True
+        self.assertTrue(canales.quiere_pr_github("pr_humana"))
+        self.assertFalse(canales.quiere_pr_github("aviso"))
+
+    def test_clave_en_un_fichero_fuera_del_repo(self):
+        with tempfile.TemporaryDirectory() as d:
+            f = Path(d) / "clave"
+            f.write_text("secreta\n", encoding="utf-8")
+            self.assertEqual(canales._secreto({"clave_archivo": str(f)}, "clave"), "secreta")
+            self.assertEqual(canales._secreto({"clave_archivo": str(Path(d) / "no-existe")}, "clave"), "")
+
+
+class Recogida(ConCanal):
+    def test_marca_recogida_solo_lo_que_se_aplica(self):
+        s = self.servidor(respuestas=json.dumps([
+            {"id": "p1", "kumiId": "t1", "tipo": "pr", "accion": "aprobar", "comentario": ""},
+            {"id": "p2", "kumiId": "t2", "tipo": "pr", "accion": "cambios", "comentario": "más grande"}]))
+        aplicadas = []
+
+        def aplicar(r):
+            if r["id"] == "p2":
+                raise RuntimeError("no se pudo")
+            aplicadas.append(r["id"])
+
+        fallos = canales.recoger_app(aplicar)
+        self.assertEqual(aplicadas, ["p1"])
+        self.assertEqual([p["cuerpo"] for p in s.de("respuestas/recogida")], [{"id": "p1"}])
+        self.assertEqual(len(fallos), 1)
+
+    def test_respuestas_vacias_no_aplican_nada(self):
+        self.servidor(respuestas="")
+        llamado = mock.Mock()
+        fallos = canales.recoger_app(llamado)
+        llamado.assert_not_called()
+        self.assertEqual(len(fallos), 1)
+
+    def test_un_objeto_suelto_cuenta_como_lista(self):
+        s = self.servidor(respuestas=json.dumps({"id": "p1", "kumiId": "t1", "accion": "aprobar"}))
+        llamado = mock.Mock()
+        canales.recoger_app(llamado)
+        llamado.assert_called_once()
+        self.assertEqual(len(s.de("respuestas/recogida")), 1)
+
+
+class AplicarRespuesta(unittest.TestCase):
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        for nombre, valor in (("TAREAS", Path(d.name)), ("lanzar_aparte", mock.Mock(return_value=1)),
+                              ("descartar", mock.Mock())):
+            p = mock.patch.object(nucleo, nombre, valor)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def tarea(self, tid="t1", **extra):
+        t = {"id": tid, "estado": "pr_humana", "raiz": "D:/x", "texto": "algo", "padre": None, **extra}
+        (nucleo.TAREAS / tid).mkdir()
+        nucleo.guardar(t)
+        return t
+
+    def test_aprobar_lanza_kumi_aprobar(self):
+        self.tarea()
+        self.assertEqual(nucleo.aplicar_respuesta_app({"id": "p1", "kumiId": "t1", "accion": "aprobar"}), "aprobar")
+        orden = nucleo.lanzar_aparte.call_args.args[0]
+        self.assertEqual(orden[-2:], ["aprobar", "t1"])
+        self.assertEqual(nucleo.cargar("t1")["respuesta_app"], "p1")
+
+    def test_cambios_lanza_rechazar_con_el_comentario(self):
+        self.tarea()
+        nucleo.aplicar_respuesta_app({"id": "p1", "kumiId": "t1", "accion": "cambios", "comentario": "botón rojo"})
+        self.assertEqual(nucleo.lanzar_aparte.call_args.args[0][-3:], ["rechazar", "t1", "botón rojo"])
+
+    def test_cambios_sin_comentario_no_se_recoge(self):
+        self.tarea()
+        with self.assertRaises(RuntimeError):
+            nucleo.aplicar_respuesta_app({"id": "p1", "kumiId": "t1", "accion": "cambios", "comentario": " "})
+        nucleo.lanzar_aparte.assert_not_called()
+
+    def test_rechazar_descarta(self):
+        self.tarea()
+        self.assertEqual(nucleo.aplicar_respuesta_app({"id": "p1", "kumiId": "t1", "accion": "rechazar"}), "descartada")
+        nucleo.descartar.assert_called_once()
+        nucleo.lanzar_aparte.assert_not_called()
+
+    def test_dos_veces_la_misma_respuesta_no_publica_dos_veces(self):
+        self.tarea()
+        r = {"id": "p1", "kumiId": "t1", "accion": "aprobar"}
+        nucleo.aplicar_respuesta_app(r)
+        self.assertEqual(nucleo.aplicar_respuesta_app(r), "ya resuelta")
+        self.assertEqual(nucleo.lanzar_aparte.call_count, 1)
+
+    def test_tarea_ya_resuelta_en_el_pc(self):
+        self.tarea(estado="publicada")
+        self.assertEqual(nucleo.aplicar_respuesta_app({"id": "p1", "kumiId": "t1", "accion": "aprobar"}), "ya resuelta")
+        nucleo.lanzar_aparte.assert_not_called()
+
+    def test_tarea_que_no_existe_no_se_recoge(self):
+        with self.assertRaises(RuntimeError):
+            nucleo.aplicar_respuesta_app({"id": "p1", "kumiId": "no-existe", "accion": "aprobar"})
+
+    def test_responder_si_aprueba_las_propuestas_de_regla(self):
+        self.tarea(estado="publicada", propuestas_regla=[{"id": "m1"}, {"id": "m2"}])
+        with mock.patch.object(nucleo, "propuestas_regla", return_value=[{"id": "m1"}]), \
+                mock.patch.object(nucleo, "regla_resolver") as resolver:
+            nucleo.aplicar_respuesta_app({"id": "p1", "kumiId": "t1", "tipo": "pregunta", "accion": "responder",
+                                          "comentario": "Sí, adelante"})
+        resolver.assert_called_once_with("m1", True)
+
+    def test_responder_otra_cosa_deja_las_propuestas_abiertas(self):
+        self.tarea(estado="publicada", propuestas_regla=[{"id": "m1"}])
+        with mock.patch.object(nucleo, "propuestas_regla", return_value=[{"id": "m1"}]), \
+                mock.patch.object(nucleo, "regla_resolver") as resolver:
+            hecho = nucleo.aplicar_respuesta_app({"id": "p1", "kumiId": "t1", "tipo": "pregunta",
+                                                  "accion": "responder", "comentario": "depende del proyecto"})
+        resolver.assert_not_called()
+        self.assertIn("apuntada", hecho)
+
+    def test_datos_del_evento(self):
+        self.tarea("padre", estado="rechazada_humano", notion="pagina-notion")
+        t = self.tarea("hija", padre="padre", rama="kumi/x", riesgo={"nivel": 2}, pr_github="https://github.com/a/b/pull/3")
+        d = nucleo.datos_evento(t, "aviso")
+        self.assertEqual(d["tareaNotion"], "pagina-notion")
+        self.assertEqual(d["riesgo"], "alto")
+        self.assertEqual(d["proyecto"], "x")
+        self.assertEqual(d["enlace"], "https://github.com/a/b/pull/3")
+        self.assertNotIn("diff", d)
+
+
+if __name__ == "__main__":
+    unittest.main()

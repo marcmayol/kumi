@@ -382,10 +382,77 @@ def avisar(t: dict, asunto: str, cuerpo: str, cliente: bool = False, tipo: str =
     carpeta = TAREAS / t["id"]
     nombre = "aviso_cliente.md" if cliente else "aviso.md"
     (carpeta / nombre).write_text(f"# {asunto}\n\n{cuerpo}\n", encoding="utf-8")
-    fallos = canales.avisar(tipo, asunto, f"{cuerpo}\n\nTarea {t['id']} · {Path(t['raiz']).name}", tarea=t["id"])
+    fallos = canales.avisar(tipo, asunto, f"{cuerpo}\n\nTarea {t['id']} · {Path(t['raiz']).name}", tarea=t["id"],
+                            datos=None if cliente else datos_evento(t, tipo))
     t.setdefault("avisos", []).append({"cuando": ahora(), "tipo": tipo, "asunto": asunto,
-                                       "canales": CFG.enrutado.get(tipo, []), **({"fallos": fallos} if fallos else {})})
+                                       "canales": canales.rutas(tipo), **({"fallos": fallos} if fallos else {})})
     guardar(t)
+
+
+RIESGO_APP = {0: "bajo", 1: "medio", 2: "alto"}
+
+
+def tarea_notion(t: dict) -> str | None:
+    """La página de Notion de la que nació la tarea (o la de su primera antepasada que la tenga)."""
+    visto = set()
+    while t and t["id"] not in visto:
+        if t.get("notion"):
+            return t["notion"]
+        visto.add(t["id"])
+        t = cargar(t["padre"]) if t.get("padre") and (TAREAS / t["padre"] / "tarea.json").exists() else None
+    return None
+
+
+def datos_evento(t: dict, tipo: str) -> dict:
+    """Lo que los canales con datos (la app) necesitan además del texto. En una PR humana, también el diff."""
+    d = {"proyecto": Path(t["raiz"]).name, "rama": t.get("rama"), "tareaNotion": tarea_notion(t),
+         "riesgo": RIESGO_APP.get((t.get("riesgo") or {}).get("nivel")), "enlace": t.get("pr_github")}
+    if tipo == "pr_humana" and t.get("rama") and t.get("base"):
+        d["diff"] = git("diff", f"{t['base']}...{t['rama']}", cwd=Path(t["raiz"]), ok=True)
+    return d
+
+
+def _gh(*args: str, cwd: Path) -> subprocess.CompletedProcess:
+    return subprocess.run(["gh", *args], cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+
+
+def pr_github(t: dict) -> str | None:
+    """Sube la rama y abre (o reutiliza) su PR en GitHub, para que el humano vea el código desde el móvil.
+    Solo si el repo tiene `origin` en GitHub. La PR es para mirar: publica Kumi con su receta al aprobar."""
+    raiz = Path(t["raiz"])
+    if "github.com" not in (git("remote", "get-url", "origin", cwd=raiz, ok=True) or ""):
+        return None
+    try:
+        git("push", "--force-with-lease", "origin", f"{t['rama']}:refs/heads/{t['rama']}", cwd=raiz)
+        r = _gh("pr", "view", t["rama"], "--json", "url,state", cwd=raiz)
+        vista = json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else {}
+        if vista.get("state") == "OPEN":
+            url = vista["url"]
+        else:
+            cuerpo = ("\n".join(f"- {m}" for m in t.get("motivos_pr", []))
+                      + f"\n\nTarea de Kumi `{t['id']}`: {t['texto'][:1500]}\n\n"
+                      f"Se aprueba desde la app o con `kumi aprobar {t['id']}`. No la fusiones aquí: "
+                      "Kumi publica con la receta del proyecto (versión, push, CI) y cierra esta PR al acabar.")
+            r = _gh("pr", "create", "--base", t["base"], "--head", t["rama"],
+                    "--title", f"Kumi: {t['texto'].splitlines()[0][:70]}", "--body", cuerpo, cwd=raiz)
+            if r.returncode:
+                raise RuntimeError(r.stderr.strip() or r.stdout.strip())
+            url = r.stdout.strip().splitlines()[-1]
+        t["pr_github"] = url
+        log(t, f"PR en GitHub: {url}")
+        return url
+    except Exception as e:  # noqa: BLE001 — sin PR en GitHub, el aviso sigue saliendo con el diff
+        log(t, f"no se pudo abrir la PR en GitHub: {e}")
+        return None
+
+
+def cerrar_pr_github(t: dict, motivo: str) -> None:
+    """Cierra la PR de GitHub que se abrió para mirar el código (ya publicada o descartada) y borra su rama remota."""
+    if not t.get("pr_github"):
+        return
+    r = _gh("pr", "close", t["pr_github"], "--comment", motivo, "--delete-branch", cwd=Path(t["raiz"]))
+    log(t, f"PR de GitHub cerrada: {t['pr_github']}" if r.returncode == 0
+        else f"no se pudo cerrar la PR de GitHub {t['pr_github']}: {(r.stderr or r.stdout).strip()[:200]}")
 
 
 # --- Plazas: una tarea por proyecto a la vez; cupo por factoría y por cadena de test ----
@@ -1007,6 +1074,8 @@ def nueva_tarea(proyecto: Path, texto: str, origen: str = "directa", padre: dict
         t.update(obra=padre["obra"], rama=padre["rama"], base=padre["base"])
     if padre and padre.get("motores_buenos"):
         t["motores_buenos"] = dict(padre["motores_buenos"])
+    if padre and padre.get("notion"):
+        t["notion"] = padre["notion"]
     guardar(t)
     if padre:
         padre.setdefault("hijas", []).append(tid)
@@ -1264,6 +1333,9 @@ def _recorrer(t: dict) -> dict:
             + f"\nRama {t['rama']} en {t['raiz']}. Aprobar: kumi aprobar {t['id']} · Cambios: kumi rechazar {t['id']} \"…\"",
             ["pr-humana"])
         guardar(t)
+        if canales.quiere_pr_github("pr_humana"):
+            pr_github(t)
+            guardar(t)
         avisar(t, "PR humana: revisa y aprueba",
                "\n".join(f"- {m}" for m in motivos_pr)
                + f"\n\nRama `{t['rama']}`. Diff: `git -C \"{t['raiz']}\" diff {t['base']}...{t['rama']}`\n\n"
@@ -1581,7 +1653,9 @@ def desplegar(t: dict, factoria: dict) -> dict:
                    f"{ahora()[:10]}. {notas}\n{resumen}. Rama {t['rama']} fusionada en {t['base']}"
                    + (f"; {t['ci']['sistema']} en verde" if t.get("ci", {}).get("estado") == "ok" else "")
                    + f". Tarea {t['id']} (origen {t['origen']}).", ["publicado"])
-    avisar(t, "Publicado y prod tests en verde" if receta.get("prod_tests") else "Publicado (sin prod tests en la receta)", resumen)
+    cerrar_pr_github(t, f"Publicado por Kumi en {t['base']} ({resumen}).")
+    avisar(t, "Publicado y prod tests en verde" if receta.get("prod_tests") else "Publicado (sin prod tests en la receta)",
+           resumen, tipo="terminada")
     if perfil.get("aviso_cliente") or receta.get("aviso_cliente"):
         avisar(t, "Cambio publicado", f"{t['texto'][:300]}\n\n{resumen}", cliente=True)
     return t
@@ -1684,6 +1758,100 @@ def orden_remota(orden: str, args: list[str], responder) -> None:
         responder(f"Error: {e}")
 
 
+def lanzar_aparte(orden: list[str]) -> int:
+    """Un proceso aparte que sigue aunque termine quien lo lanza (la pasada de la recepción)."""
+    kw = dict(stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    if sys.platform != "win32":
+        return subprocess.Popen(orden, start_new_session=True, **kw).pid
+    banderas = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+    try:
+        return subprocess.Popen(orden, creationflags=banderas | 0x01000000, **kw).pid   # BREAKAWAY_FROM_JOB
+    except OSError:
+        return subprocess.Popen(orden, creationflags=banderas, **kw).pid
+
+
+def descartar(t: dict, motivo: str) -> None:
+    """El humano no quiere el cambio: la tarea se cierra sin publicar y sin relanzar nada."""
+    previo = t["estado"]
+    t["estado"] = "descartada"
+    log(t, f"descartada por {CFG.humano}: {motivo} (estado previo: {previo})")
+    if t.get("decision_pr"):
+        brain_cerrar(t, t["decision_pr"], f"{CFG.humano} la descartó: {motivo[:200]}")
+    cerrar_pr_github(t, f"Descartada por {CFG.humano}: {motivo[:500]}")
+    if t.get("obra") and str(t["obra"]).startswith(str(OBRAS)) and Path(t["obra"]).exists():
+        git("worktree", "remove", "--force", t["obra"], cwd=Path(t["raiz"]), ok=True)
+    guardar(t)
+    if pagina := tarea_notion(t):          # que la recepción no la vuelva a lanzar
+        try:
+            from . import recepcion
+            recepcion.anotar(pagina, f"Descartada por {CFG.humano}: {motivo}. Tarea de Kumi {t['id']}, sin publicar.")
+            recepcion.poner_estado(pagina, "Listo")
+        except Exception as e:  # noqa: BLE001
+            log(t, f"no se pudo cerrar la página de Notion {pagina}: {e}")
+            guardar(t)
+
+
+SI_APP = re.compile(r"^\s*(s[ií]|vale|ok|adelante|apruebo|aprobad[ao]s?|dale)\b", re.I)
+NO_APP = re.compile(r"^\s*(no|desc[aá]rta(la|las|lo|los)?|descartad[ao]s?|rechaz)", re.I)
+
+
+def responder_pregunta(t: dict, accion: str, comentario: str) -> str:
+    """Una pregunta contestada en la app. Hoy las preguntas son propuestas de regla de oficio: «sí» las aprueba
+    y «no» las descarta. Otra respuesta queda apuntada y las propuestas siguen abiertas."""
+    abiertas = {m["id"] for m in propuestas_regla()}
+    pendientes = [p for p in t.get("propuestas_regla", []) if p.get("id") in abiertas]
+    si = accion == "aprobar" or (accion == "responder" and SI_APP.match(comentario))
+    no = accion == "rechazar" or (accion == "responder" and NO_APP.match(comentario))
+    if pendientes and (si or no):
+        for p in pendientes:
+            regla_resolver(p["id"], bool(si))
+        hecho = f"{len(pendientes)} propuesta(s) de regla {'aprobadas' if si else 'descartadas'}"
+    elif pendientes:
+        hecho = "respuesta apuntada; las propuestas siguen abiertas (kumi aprobar-regla / descartar-regla)"
+    else:
+        hecho = "no quedaba nada abierto"
+    log(t, f"app: {CFG.humano} contestó la pregunta ({accion}: {comentario[:300]}) → {hecho}")
+    guardar(t)
+    return hecho
+
+
+def aplicar_respuesta_app(r: dict) -> str:
+    """Aplica lo que el humano contestó en la app (canal «app»). Si lanza una excepción, la respuesta no se marca como
+    recogida y se reintenta en la siguiente pasada; por eso todo lo que hace es idempotente."""
+    accion, tid = r.get("accion"), str(r.get("kumiId") or "")
+    comentario = (r.get("comentario") or "").strip()
+    if not tid or not (TAREAS / tid / "tarea.json").exists():
+        raise RuntimeError(f"no existe la tarea «{tid}»")
+    t = cargar(tid)
+    if r.get("tipo") == "pregunta" or accion == "responder":
+        return responder_pregunta(t, accion, comentario)
+    if t.get("respuesta_app") == r.get("id") or t["estado"] != "pr_humana":
+        # Ya aplicada (falló el marcarla como recogida) o resuelta por otro lado (kumi aprobar en el PC).
+        log(t, f"app: respuesta «{accion}» recogida sin hacer nada: " + ("ya estaba aplicada" if t.get("respuesta_app") == r.get("id")
+                                                                       else f"la tarea ya está en «{t['estado']}»"))
+        guardar(t)
+        return "ya resuelta"
+    yo = [sys.executable, "-m", "kumi"]
+    if accion == "aprobar":
+        orden = yo + ["aprobar", tid]
+    elif accion == "cambios":
+        if not comentario:
+            raise RuntimeError("«cambios» sin comentario")
+        orden = yo + ["rechazar", tid, comentario]
+    elif accion == "rechazar":
+        orden = None
+    else:
+        raise RuntimeError(f"acción desconocida «{accion}»")
+    t["respuesta_app"] = r.get("id")
+    log(t, f"app: {CFG.humano} respondió «{accion}»" + (f": {comentario[:300]}" if comentario else ""))
+    guardar(t)
+    if orden is None:
+        descartar(t, comentario or "rechazada desde la app")
+        return "descartada"
+    lanzar_aparte(orden)                    # publicar o rehacer puede tardar (CI, factorías): en su proceso
+    return accion
+
+
 def main() -> None:
     for flujo in (sys.stdout, sys.stderr):
         flujo.reconfigure(encoding="utf-8")
@@ -1710,9 +1878,13 @@ def main() -> None:
     a.add_argument("--origen", default="directa")
     for n in ("ver", "aprobar", "reanudar", "limpiar"):
         sub.add_parser(n).add_argument("id")
-    r = sub.add_parser("rechazar")
+    r = sub.add_parser("rechazar", help="pide cambios: Kumi relanza la tarea con el comentario")
     r.add_argument("id")
     r.add_argument("comentario")
+    dsc = sub.add_parser("descartar", help="cierra una tarea sin publicar ni relanzar nada")
+    dsc.add_argument("id")
+    dsc.add_argument("motivo", nargs="?", default="")
+    sub.add_parser("app", help="recoge y aplica lo que se ha contestado en la app (canal app; la recepción ya lo hace)")
     sub.add_parser("aprobar-cadena").add_argument("nombre")
     nv = sub.add_parser("nuevo", help="crea un proyecto que aún no existe y encarga su primera versión")
     nv.add_argument("texto", help="qué quieres que sea")
@@ -1781,6 +1953,16 @@ def main() -> None:
                            "humano", t, t["modo"], t.get("ruta_pedida"), misma_obra=True)
         aprender(hija, x.comentario)
         print(recorrer(hija)["estado"])
+    elif x.orden == "descartar":
+        t = cargar(x.id)
+        if t["estado"] in ("publicada", "descartada"):
+            raise SystemExit(f"La tarea ya está en «{t['estado']}».")
+        descartar(t, x.motivo or f"descartada a mano por {CFG.humano}")
+        print(t["estado"])
+    elif x.orden == "app":
+        fallos = canales.recoger_app(lambda r: print(f"{r.get('kumiId')} {r.get('accion')}: {aplicar_respuesta_app(r)}"))
+        if fallos:
+            raise SystemExit(1)
     elif x.orden == "reanudar":
         t = cargar(x.id)
         t.pop("tope_gasto", None)            # si se paró por gasto, se vuelve a mirar con los topes de ahora

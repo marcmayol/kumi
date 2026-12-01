@@ -122,8 +122,26 @@ Por dónde entra el trabajo y por dónde habla Kumi: avisos, preguntas y aprobac
 | Telegram (`kumi escuchar`) | ✓ con botones Aprobar / Pedir cambios | ✓ `/tarea`, `/aprobar`, `/rechazar`, `/estado` |
 | Discord (webhook), ntfy, correo | ✓ | |
 | Notion (`kumi recepcion`) | ✓ | ✓ |
+| app (una API de webhooks, por ejemplo un flujo de n8n) | ✓ PR humanas con su diff, preguntas y tareas terminadas | ✓ aprobar, rechazar, pedir cambios, responder |
 
-`[enrutado]` decide qué tipo de mensaje va por cada canal. Solo aprueba quien está en `aprobadores`.
+`[enrutado]` decide qué tipo de mensaje va por cada canal: `aviso`, `pr_humana`, `pregunta`, `cliente` y `terminada` (una tarea publicada; si no está, va por los canales de `aviso`). Solo aprueba quien está en `aprobadores`.
+
+### App
+
+Para aprobar desde el móvil con una app propia, sin abrir puertos: Kumi solo hace peticiones de salida a una API de webhooks.
+
+```toml
+[canales.app]
+base = "https://tu-servidor/webhook/kumi-tasks"
+clave_archivo = "%LOCALAPPDATA%/Kumi/clave_app"   # o clave_env; va en la cabecera X-Kumi-Clave
+abrir_pr = true          # en las PR humanas, sube la rama y abre su PR en GitHub para ver el código
+```
+
+- `POST {base}/eventos` con `kumiId`, `tipo` (`pr`, `pregunta` o `terminada`), `titulo`, `resumen`, `proyecto`, `tareaNotion`, `rama`, `enlace` (la PR de GitHub), `riesgo` (`bajo`, `medio`, `alto`) y `diff` (`git diff base...rama`, hasta 190.000 caracteres). Tiene que contestar `{"ok": true}`.
+- `GET {base}/respuestas` devuelve `[{"id", "kumiId", "tipo", "accion", "comentario"}]`. `aprobar` hace lo mismo que `kumi aprobar`, `cambios` lo mismo que `kumi rechazar` con el comentario, `rechazar` descarta la tarea (`kumi descartar`) y `responder` contesta una pregunta («sí» o «no» a las propuestas de regla).
+- `POST {base}/respuestas/recogida` con `{"id"}`, solo cuando la respuesta ya está aplicada. Si algo falla, no se marca y se reintenta en la siguiente pasada.
+
+`kumi recepcion` recoge las respuestas en cada pasada; `kumi app` lo hace a mano. Una respuesta vacía de la API cuenta como error. La PR de GitHub es solo para mirar: Kumi publica con la receta del proyecto y la cierra al acabar.
 
 ### Notion
 

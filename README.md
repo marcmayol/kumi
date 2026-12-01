@@ -122,8 +122,26 @@ Where work comes in and where Kumi talks: notices, questions and human PR approv
 | Telegram (`kumi escuchar`) | ✓ with Approve / Request changes buttons | ✓ `/tarea`, `/aprobar`, `/rechazar`, `/estado` |
 | Discord (webhook), ntfy, email | ✓ | |
 | Notion (`kumi recepcion`) | ✓ | ✓ |
+| app (a webhook API, e.g. an n8n flow) | ✓ human PRs with their diff, questions and finished tasks | ✓ approve, reject, request changes, answer |
 
-`[enrutado]` routes each message type to its channels. Only people listed in `aprobadores` can approve.
+`[enrutado]` routes each message type to its channels: `aviso`, `pr_humana`, `pregunta`, `cliente` and `terminada` (a shipped task; if missing, it goes through the `aviso` channels). Only people listed in `aprobadores` can approve.
+
+### App
+
+To approve from your phone with your own app, without opening any port: Kumi only makes outgoing requests to a webhook API.
+
+```toml
+[canales.app]
+base = "https://your-server/webhook/kumi-tasks"
+clave_archivo = "%LOCALAPPDATA%/Kumi/app_key"   # or clave_env; sent in the X-Kumi-Clave header
+abrir_pr = true          # on human PRs, push the branch and open its GitHub PR so the code can be read
+```
+
+- `POST {base}/eventos` with `kumiId`, `tipo` (`pr`, `pregunta` or `terminada`), `titulo`, `resumen`, `proyecto`, `tareaNotion`, `rama`, `enlace` (the GitHub PR), `riesgo` (`bajo`, `medio`, `alto`) and `diff` (`git diff base...branch`, up to 190,000 characters). It must answer `{"ok": true}`.
+- `GET {base}/respuestas` returns `[{"id", "kumiId", "tipo", "accion", "comentario"}]`. `aprobar` does what `kumi aprobar` does, `cambios` what `kumi rechazar` does with the comment, `rechazar` drops the task (`kumi descartar`) and `responder` answers a question (yes or no to rule proposals).
+- `POST {base}/respuestas/recogida` with `{"id"}`, only once the answer has been applied. If anything fails it is left unmarked and retried on the next pass.
+
+`kumi recepcion` collects answers on every pass; `kumi app` does it by hand. An empty response from the API counts as an error. The GitHub PR is only for reading: Kumi ships with the project's recipe and closes it when done.
 
 ### Notion
 
