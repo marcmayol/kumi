@@ -142,6 +142,21 @@ class Recogida(ConCanal):
         llamado.assert_not_called()
         self.assertEqual(len(fallos), 1)
 
+    def test_sin_clave_el_canal_queda_apagado_sin_fallar(self):
+        s = self.servidor(respuestas=json.dumps([{"id": "p1", "kumiId": "t1", "accion": "aprobar"}]))
+        sin_clave = {"app": {"tipo": "app", "base": CANAL["base"], "clave_env": "KUMI_PRUEBA_NO_EXISTE"}}
+        with mock.patch.object(CFG, "canales", sin_clave), mock.patch.dict("os.environ", {}, clear=False):
+            llamado = mock.Mock()
+            self.assertEqual(canales.recoger_app(llamado), [])
+            self.assertEqual(canales.avisar("pr_humana", "PR", "cuerpo", tarea="t1"), [])
+        llamado.assert_not_called()
+        self.assertEqual(s.peticiones, [])
+
+    def test_vista_se_recoge_sin_hacer_nada(self):
+        s = self.servidor(respuestas=json.dumps([{"id": "p1", "kumiId": "t1", "accion": "vista"}]))
+        self.assertEqual(canales.recoger_app(nucleo.aplicar_respuesta_app), [])
+        self.assertEqual([p["cuerpo"] for p in s.de("respuestas/recogida")], [{"id": "p1"}])
+
     def test_un_objeto_suelto_cuenta_como_lista(self):
         s = self.servidor(respuestas=json.dumps({"id": "p1", "kumiId": "t1", "accion": "aprobar"}))
         llamado = mock.Mock()

@@ -138,10 +138,10 @@ abrir_pr = true          # en las PR humanas, sube la rama y abre su PR en GitHu
 ```
 
 - `POST {base}/eventos` con `kumiId`, `tipo` (`pr`, `pregunta` o `terminada`), `titulo`, `resumen`, `proyecto`, `tareaNotion`, `rama`, `enlace` (la PR de GitHub), `riesgo` (`bajo`, `medio`, `alto`) y `diff` (`git diff base...rama`, hasta 190.000 caracteres). Tiene que contestar `{"ok": true}`.
-- `GET {base}/respuestas` devuelve `[{"id", "kumiId", "tipo", "accion", "comentario"}]`. `aprobar` hace lo mismo que `kumi aprobar`, `cambios` lo mismo que `kumi rechazar` con el comentario, `rechazar` descarta la tarea (`kumi descartar`) y `responder` contesta una pregunta («sí» o «no» a las propuestas de regla).
+- `GET {base}/respuestas` devuelve `[{"id", "kumiId", "tipo", "accion", "comentario"}]`. `aprobar` hace lo mismo que `kumi aprobar`, `cambios` lo mismo que `kumi rechazar` con el comentario, `rechazar` descarta la tarea (`kumi descartar`) y `responder` contesta una pregunta («sí» o «no» a las propuestas de regla); `vista` solo se marca como recogida.
 - `POST {base}/respuestas/recogida` con `{"id"}`, solo cuando la respuesta ya está aplicada. Si algo falla, no se marca y se reintenta en la siguiente pasada.
 
-`kumi recepcion` recoge las respuestas en cada pasada; `kumi app` lo hace a mano. Una respuesta vacía de la API cuenta como error. La PR de GitHub es solo para mirar: Kumi publica con la receta del proyecto y la cierra al acabar.
+Sin `base` o sin clave el canal queda apagado sin dar error. `kumi recepcion` recoge las respuestas en cada pasada; `kumi app` lo hace a mano. Una respuesta vacía de la API cuenta como error. La PR de GitHub es solo para mirar: Kumi publica con la receta del proyecto y la cierra al acabar.
 
 ### Notion
 

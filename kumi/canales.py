@@ -146,6 +146,11 @@ class AppError(RuntimeError):
     pass
 
 
+def app_activa(c: dict) -> bool:
+    """Un canal «app» sin `base` o sin clave está apagado: no avisa ni recoge, y no cuenta como fallo."""
+    return bool(str(c.get("base", "")).strip() and _secreto(c, "clave"))
+
+
 def _app(c: dict, ruta: str, datos: dict | None = None):
     base, clave = str(c.get("base", "")).rstrip("/"), _secreto(c, "clave")
     if not base or not clave:
@@ -168,7 +173,7 @@ def _app(c: dict, ruta: str, datos: dict | None = None):
 def app(c: dict, asunto: str, cuerpo: str, tipo: str = "aviso", tarea: str | None = None,
         datos: dict | None = None, **_) -> None:
     """Crea el aviso en la app (una fila de «PRs de Kumi»). Solo PR humanas, preguntas y tareas terminadas."""
-    if tipo not in TIPO_APP:
+    if tipo not in TIPO_APP or not app_activa(c):
         return
     ev = {"kumiId": tarea, "tipo": TIPO_APP[tipo], "titulo": asunto[:200], "resumen": cuerpo[:4000], **(datos or {})}
     if ev.get("diff") and len(ev["diff"]) > DIFF_MAX:
@@ -191,7 +196,7 @@ def recoger_app(aplicar) -> list[str]:
     Si falla, no se marca y se reintenta en la siguiente pasada. Devuelve lo que no se pudo aplicar."""
     fallos = []
     for nombre, c in CFG.canales.items():
-        if (c or {}).get("tipo", nombre) != "app":
+        if (c or {}).get("tipo", nombre) != "app" or not app_activa(c):
             continue
         try:
             pendientes = respuestas_app(c)
