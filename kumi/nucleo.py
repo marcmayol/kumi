@@ -1379,15 +1379,20 @@ def receta_publicar(t: dict, factoria: dict) -> tuple[dict, str]:
 
 
 def toml_simple(d: dict, prefijo: str = "") -> str:
+    # TOML no tiene null: una clave sin valor (p. ej. `code` en un proyecto sin versionCode) se omite.
+    # Con `code = null` la receta ya no se podía leer y la tarea fallaba al publicar.
     lineas, tablas = [], []
     for k, v in d.items():
+        if v is None:
+            continue
         if isinstance(v, dict):
             tablas.append((k, v))
         else:
             lineas.append(f"{k} = {json.dumps(v, ensure_ascii=False)}")
     texto = "\n".join(lineas) + "\n"
     for k, v in tablas:
-        texto += f"\n[{k}]\n" + "\n".join(f"{kk} = {json.dumps(vv, ensure_ascii=False)}" for kk, vv in v.items()) + "\n"
+        texto += f"\n[{k}]\n" + "\n".join(
+            f"{kk} = {json.dumps(vv, ensure_ascii=False)}" for kk, vv in v.items() if vv is not None) + "\n"
     return texto
 
 

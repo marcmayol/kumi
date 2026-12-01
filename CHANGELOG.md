@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- Fixed: the publishing recipe that Kumi detects and saves as TOML wrote `code = null` for projects with a version but no version code (Cargo, npm…). TOML has no null, so the recipe could not be read back and the task failed when publishing. Keys without a value are now left out. First unit tests, in `pruebas/` (`uv run python -m unittest discover -s pruebas`).
+
 ## 0.3.0 (2026-11-12)
 
 - Traces: each task is an OpenTelemetry trace (task → steps → what each agent does). Every agent gets `TRACEPARENT`; Claude Code hangs its model calls, tools and subagents under the step that launched it. Child tasks stay in their parent's trace. With `[trazas] endpoint`, Kumi sends its spans over OTLP/HTTP (no new dependencies) and turns on Claude Code's telemetry towards the same receiver.
