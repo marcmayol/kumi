@@ -311,6 +311,15 @@ def oficina(t: dict, cuerpo: str) -> tuple[str | None, str]:
     return valor, re.sub(r"^\s*RESUMEN:\s*", "", m.group(2).strip(), flags=re.I)
 
 
+def avisar_oficina(item: dict, valor: str | None, resumen: str) -> list[str]:
+    """Lo que hace la oficina también se avisa: «terminada» si quedó Listo (va a la app); si no, un aviso."""
+    tipo = "terminada" if valor == "Listo" else "aviso"
+    asunto = (f"Hecha: {item['titulo']}" if valor == "Listo" else
+              f"Sigue en progreso: {item['titulo']}" if valor else f"La oficina no pudo con: {item['titulo']}")
+    return kumi.canales.avisar(tipo, asunto[:200], (resumen or "")[-4000:], tarea=f"notion-{item['id']}",
+                               datos={"proyecto": item.get("app") or item.get("categoria"), "tareaNotion": item["id"]})
+
+
 # --- Megafactoría: lo que es de un repo -------------------------------------------------------
 
 def resumen_kumi(t: dict) -> str:
@@ -395,6 +404,7 @@ def atender(item: dict, e: dict, simular: bool) -> None:
             anotar(item["id"], resumen)
             poner_estado(item["id"], valor)
             log(f"→ {valor}: {resumen[:300]}")
+        avisar_oficina(item, valor, resumen)
         registro["resultado"] = valor
     registro["editada"] = _notion("GET", f"pages/{item['id']}")["last_edited_time"]
     with bloqueo():                          # otros procesos escriben a la vez: solo se toca su entrada

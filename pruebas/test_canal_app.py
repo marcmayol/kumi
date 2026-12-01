@@ -234,5 +234,25 @@ class AplicarRespuesta(unittest.TestCase):
         self.assertNotIn("diff", d)
 
 
+class Oficina(ConCanal):
+    def test_lo_que_hace_la_oficina_llega_como_terminada(self):
+        from kumi import recepcion
+        s = self.servidor()
+        CFG.enrutado["terminada"] = ["app"]
+        item = {"id": "pagina-1", "titulo": "Instalador", "categoria": "Desarrollo", "app": None}
+        self.assertEqual(recepcion.avisar_oficina(item, "Listo", "Hecho: release 0.2.0"), [])
+        [p] = s.de("eventos")
+        self.assertEqual(p["cuerpo"]["tipo"], "terminada")
+        self.assertEqual(p["cuerpo"]["tareaNotion"], "pagina-1")
+        self.assertEqual(p["cuerpo"]["proyecto"], "Desarrollo")
+
+    def test_si_sigue_en_progreso_no_va_a_la_app(self):
+        from kumi import recepcion
+        s = self.servidor()
+        CFG.enrutado["aviso"] = ["app"]
+        recepcion.avisar_oficina({"id": "p", "titulo": "x"}, "En progreso", "falta algo")
+        self.assertEqual(s.de("eventos"), [])
+
+
 if __name__ == "__main__":
     unittest.main()
