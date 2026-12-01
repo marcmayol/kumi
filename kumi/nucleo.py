@@ -1820,6 +1820,8 @@ def aplicar_respuesta_app(r: dict) -> str:
     recogida y se reintenta en la siguiente pasada; por eso todo lo que hace es idempotente."""
     accion, tid = r.get("accion"), str(r.get("kumiId") or "")
     comentario = (r.get("comentario") or "").strip()
+    if accion == "vista":                   # la app solo dice que el humano la abrió: nada que aplicar
+        return "vista"
     if not tid or not (TAREAS / tid / "tarea.json").exists():
         raise RuntimeError(f"no existe la tarea «{tid}»")
     t = cargar(tid)
