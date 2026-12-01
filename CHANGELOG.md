@@ -9,6 +9,7 @@
 - `kumi descartar <id> [reason]`: closes a task without shipping or relaunching anything (decision closed, worktree removed, Notion page set to «Listo»).
 - Secrets can live in a file outside the repo: `<key>_archivo` next to `<key>_env`.
 - Tasks that come from Notion remember their page, and their child tasks inherit it.
+- Tasks that the office (oficina) does on its own, with no repo, now notify too: `terminada` when they end «Listo», `aviso` otherwise. Before, they reached no channel, so they never showed up in the app.
 
 ## 0.3.0 (2026-11-12)
 
