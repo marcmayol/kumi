@@ -3,6 +3,12 @@
 ## Unreleased
 
 - Fixed: the publishing recipe that Kumi detects and saves as TOML wrote `code = null` for projects with a version but no version code (Cargo, npm…). TOML has no null, so the recipe could not be read back and the task failed when publishing. Keys without a value are now left out. First unit tests, in `pruebas/` (`uv run python -m unittest discover -s pruebas`).
+- New `app` channel: your own phone app talks to Kumi through a webhook API (e.g. an n8n flow), outgoing requests only. Human PRs, questions and finished tasks are sent to `POST /eventos` with project, branch, risk and the diff; answers are read from `GET /respuestas` on every `kumi recepcion` pass (or `kumi app`) and marked with `POST /respuestas/recogida` only once applied, so a failure is retried. An empty response counts as an error.
+- `abrir_pr = true` on a channel: on a human PR, Kumi pushes the branch and opens (or reuses) its GitHub PR so the code can be read on the phone, and closes it when the task ships or is dropped.
+- New message type `terminada` for shipped tasks (falls back to the `aviso` channels).
+- `kumi descartar <id> [reason]`: closes a task without shipping or relaunching anything (decision closed, worktree removed, Notion page set to «Listo»).
+- Secrets can live in a file outside the repo: `<key>_archivo` next to `<key>_env`.
+- Tasks that come from Notion remember their page, and their child tasks inherit it.
 
 ## 0.3.0 (2026-11-12)
 

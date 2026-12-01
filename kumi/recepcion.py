@@ -354,6 +354,8 @@ def megafactoria(item: dict, proyecto: str, cuerpo: str, previa: dict | None) ->
             t = kumi.cargar(t["hijas"][-1])
         return t["estado"], t
     t = kumi.nueva_tarea(Path(proyecto), texto, origen)
+    t["notion"] = item["id"]                 # para que los avisos (la app) sepan de qué tarea de Notion vienen
+    kumi.guardar(t)
     if item["tipo"] == "ideas":
         t["siempre_humano"] = f"es una idea de Notion: las ideas nunca se publican sin {H}"
         kumi.guardar(t)
@@ -470,6 +472,9 @@ def una(tipo: str, pid: str) -> None:
 def pasada(simular: bool) -> None:
     """Lanza a la vez todas las tareas e ideas que tocan (hasta [recursos] max_paralelo, y mientras quede sitio
     en el equipo), cada una en su proceso, y termina enseguida."""
+    if not simular:
+        for f in kumi.canales.recoger_app(kumi.aplicar_respuesta_app):
+            log(f"app: {f}")
     if not BD_TAREAS and not BD_IDEAS:
         raise SystemExit("No hay canal Notion en kumi.toml ([canales.notion] tareas = … / ideas = …)")
     tareas = leer_bd(BD_TAREAS, "tareas") if BD_TAREAS else []

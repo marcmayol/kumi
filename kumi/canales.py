@@ -4,6 +4,7 @@ Un canal sirve para cuatro cosas: entrar tareas, avisar, preguntar y pedir la ap
 En `kumi.toml`, `[enrutado]` dice por qué canales va cada tipo de mensaje:
 
     aviso      publicado, parado, rollback…
+    terminada  una tarea publicada (si no está en [enrutado], va por los canales de `aviso`)
     pr_humana  algo listo para producción que espera un sí
     pregunta   una decisión que solo puede tomar una persona (propuestas de regla, choques…)
     cliente    el aviso al cliente, si el proyecto lo pide
@@ -13,6 +14,7 @@ Canales de serie (sin dependencias):
     telegram    bot: avisa, con botones Aprobar/Rechazar; `kumi escuchar` recibe   ida y vuelta
     discord     webhook de un canal                                                    solo avisa
     ntfy        un tema de ntfy.sh o de un servidor propio                             solo avisa
+    app         la app del humano, a través de una API de webhooks (n8n…)              ida y vuelta
     correo      SMTP                                                                   solo avisa
     notion      bases de datos de tareas e ideas (recepcion.py)                        ida y vuelta
 
@@ -30,14 +32,21 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from email.message import EmailMessage
+from pathlib import Path
 
 from .config import CFG
 
 
 def _secreto(c: dict, clave: str) -> str:
-    """Los secretos no van en el toml: el toml dice en qué variable de entorno están (`<clave>_env`)."""
+    """Los secretos no van en el toml: el toml dice en qué variable de entorno (`<clave>_env`) o en qué
+    fichero fuera del repo (`<clave>_archivo`) están."""
     if c.get(f"{clave}_env"):
         return os.environ.get(c[f"{clave}_env"], "")
+    if c.get(f"{clave}_archivo"):
+        try:
+            return Path(os.path.expandvars(os.path.expanduser(c[f"{clave}_archivo"]))).read_text(encoding="utf-8").strip()
+        except OSError:
+            return ""
     return str(c.get(clave, ""))
 
 
@@ -118,20 +127,117 @@ def correo(c: dict, asunto: str, cuerpo: str, para: str | None = None, **_) -> N
         s.send_message(m)
 
 
-ENVIO = {"escritorio": escritorio, "telegram": telegram, "discord": discord, "ntfy": ntfy, "correo": correo}
+# --- App: la app del humano, con una API de webhooks (p. ej. un flujo de n8n) ----------------------------
+#
+#   [canales.app]
+#   base = "https://<vps>/webhook/kumi-tasks"
+#   clave_archivo = "%LOCALAPPDATA%/Kumi/kumi_tasks_clave"   # cabecera X-Kumi-Clave; nunca en el repo
+#   abrir_pr = true          # en las PR humanas, subir la rama y abrir la PR en GitHub para verla en el móvil
+#
+# Kumi solo hace peticiones de salida: POST /eventos para avisar, GET /respuestas para recoger lo que el
+# humano contestó en la app y POST /respuestas/recogida cuando ya lo ha aplicado. Quien tiene la clave
+# puede aprobar: la clave hace de lista de aprobadores.
+
+TIPO_APP = {"pr_humana": "pr", "pregunta": "pregunta", "terminada": "terminada"}
+DIFF_MAX = 190_000                  # lo que n8n guarda en Notion; mandar más es gastar red
 
 
-def avisar(tipo: str, asunto: str, cuerpo: str, tarea: str | None = None, para: str | None = None) -> list[str]:
-    """Manda el mensaje por los canales que `[enrutado]` asigna a su tipo. Devuelve los que fallaron."""
+class AppError(RuntimeError):
+    pass
+
+
+def _app(c: dict, ruta: str, datos: dict | None = None):
+    base, clave = str(c.get("base", "")).rstrip("/"), _secreto(c, "clave")
+    if not base or not clave:
+        raise AppError("falta `base` o la clave (`clave_archivo` o `clave_env`)")
+    req = urllib.request.Request(f"{base}/{ruta}", data=None if datos is None else json.dumps(datos).encode(),
+                                 method="GET" if datos is None else "POST",
+                                 headers={"content-type": "application/json", "X-Kumi-Clave": clave,
+                                          "user-agent": "kumi"})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        texto = r.read().decode("utf-8", errors="replace").strip()
+    # Si el flujo de n8n se rompe a mitad (p. ej. sin acceso a Notion) responde 200 con el cuerpo vacío.
+    if not texto:
+        raise AppError(f"{ruta} respondió vacío (¿n8n sin acceso a Notion?)")
+    try:
+        return json.loads(texto)
+    except json.JSONDecodeError as e:
+        raise AppError(f"{ruta} no devolvió JSON: {texto[:200]}") from e
+
+
+def app(c: dict, asunto: str, cuerpo: str, tipo: str = "aviso", tarea: str | None = None,
+        datos: dict | None = None, **_) -> None:
+    """Crea el aviso en la app (una fila de «PRs de Kumi»). Solo PR humanas, preguntas y tareas terminadas."""
+    if tipo not in TIPO_APP:
+        return
+    ev = {"kumiId": tarea, "tipo": TIPO_APP[tipo], "titulo": asunto[:200], "resumen": cuerpo[:4000], **(datos or {})}
+    if ev.get("diff") and len(ev["diff"]) > DIFF_MAX:
+        ev["diff"] = ev["diff"][:DIFF_MAX] + "\n… (diff recortado)"
+    r = _app(c, "eventos", {k: v for k, v in ev.items() if v not in (None, "", [], {})})
+    if not (isinstance(r, dict) and r.get("ok")):
+        raise AppError(f"/eventos no confirmó el aviso: {str(r)[:200]}")
+
+
+def respuestas_app(c: dict) -> list[dict]:
+    """Lo que el humano ha contestado en la app y Kumi aún no ha recogido."""
+    r = _app(c, "respuestas")
+    if isinstance(r, dict):              # n8n devuelve un objeto suelto cuando solo hay uno
+        r = r.get("respuestas", [r] if r.get("id") else [])
+    return [x for x in r if isinstance(x, dict) and x.get("id") and x.get("accion")]
+
+
+def recoger_app(aplicar) -> list[str]:
+    """Una pasada por todos los canales «app»: `aplicar(respuesta)` y, si no falla, se marca como recogida.
+    Si falla, no se marca y se reintenta en la siguiente pasada. Devuelve lo que no se pudo aplicar."""
     fallos = []
-    for nombre in CFG.enrutado.get(tipo, []):
+    for nombre, c in CFG.canales.items():
+        if (c or {}).get("tipo", nombre) != "app":
+            continue
+        try:
+            pendientes = respuestas_app(c)
+        except Exception as e:  # noqa: BLE001 — un canal caído no para la recepción
+            fallos.append(f"{nombre}: {e}")
+            continue
+        for r in pendientes:
+            try:
+                aplicar(r)
+                _app(c, "respuestas/recogida", {"id": r["id"]})
+            except Exception as e:  # noqa: BLE001
+                fallos.append(f"{nombre} {r.get('kumiId')} {r.get('accion')}: {e}")
+    if fallos:
+        print("[kumi] respuestas de la app sin aplicar: " + "; ".join(fallos), file=sys.stderr)
+    return fallos
+
+
+ENVIO = {"escritorio": escritorio, "telegram": telegram, "discord": discord, "ntfy": ntfy, "correo": correo, "app": app}
+
+
+def rutas(tipo: str) -> list[str]:
+    """Los canales de un tipo de mensaje. `terminada` es un aviso más si no tiene enrutado propio."""
+    if tipo == "terminada" and "terminada" not in CFG.enrutado:
+        return list(CFG.enrutado.get("aviso", []))
+    return list(CFG.enrutado.get(tipo, []))
+
+
+def quiere_pr_github(tipo: str) -> bool:
+    """¿Algún canal de este tipo de mensaje quiere la PR abierta en GitHub (`abrir_pr`)?"""
+    return any((CFG.canales.get(n) or {}).get("abrir_pr") for n in rutas(tipo))
+
+
+def avisar(tipo: str, asunto: str, cuerpo: str, tarea: str | None = None, para: str | None = None,
+           datos: dict | None = None) -> list[str]:
+    """Manda el mensaje por los canales que `[enrutado]` asigna a su tipo. Devuelve los que fallaron.
+    `datos` son los campos estructurados (proyecto, rama, riesgo, diff, enlace…) que usan los canales que
+    los entienden (la app); los demás los ignoran."""
+    fallos = []
+    for nombre in rutas(tipo):
         c = CFG.canales.get(nombre)
         clase = (c or {}).get("tipo", nombre)
         if c is None or clase not in ENVIO:
             fallos.append(f"{nombre}: canal no configurado")
             continue
         try:
-            ENVIO[clase](c, asunto, cuerpo, tipo=tipo, tarea=tarea, para=para)
+            ENVIO[clase](c, asunto, cuerpo, tipo=tipo, tarea=tarea, para=para, datos=datos)
         except Exception as e:  # noqa: BLE001 — un canal caído no para la tarea
             fallos.append(f"{nombre}: {e}")
     if fallos:
