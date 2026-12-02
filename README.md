@@ -141,7 +141,7 @@ abrir_pr = true          # on human PRs, push the branch and open its GitHub PR 
 - `GET {base}/respuestas` returns `[{"id", "kumiId", "tipo", "accion", "comentario"}]`. `aprobar` does what `kumi aprobar` does, `cambios` what `kumi rechazar` does with the comment, `rechazar` drops the task (`kumi descartar`) and `responder` answers a question (yes or no to rule proposals); `vista` is just marked as collected.
 - `POST {base}/respuestas/recogida` with `{"id"}`, only once the answer has been applied. If anything fails it is left unmarked and retried on the next pass.
 
-Without `base` or a key the channel stays off without errors. `kumi recepcion` collects answers on every pass; `kumi app` does it by hand. An empty response from the API counts as an error. The GitHub PR is only for reading: Kumi ships with the project's recipe and closes it when done.
+Without `base` or a key the channel stays off without errors. To route a Notion task without a model deciding, put a line `Kumi: oficina` or `Kumi: <repo>` in the page; otherwise the first decision is remembered. `kumi recepcion` collects answers on every pass; `kumi app` does it by hand. An empty response from the API counts as an error. The GitHub PR is only for reading: Kumi ships with the project's recipe and closes it when done.
 
 ### Notion
 

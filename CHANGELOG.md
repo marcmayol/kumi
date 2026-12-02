@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- `kumi recepcion` no longer re-decides where a task goes on every pass: a page can say it (`Kumi: oficina` or `Kumi: <repo>`), and otherwise the first decision is remembered. A task that comes back every day (a post with a date) always goes to the same place. The classifier is also told that publishing a post is not a code change.
+
 - Human PRs explain themselves in plain words, readable on a phone: what was asked, what Kumi did, which files change, how the tests went, why it needs you and what each answer does. The title is the task, not «PR humana».
 - A task whose factory changes nothing ends as `sin_cambios` with a normal notice: no tests, no PR, no publishing, and its worktree and branch are removed.
 

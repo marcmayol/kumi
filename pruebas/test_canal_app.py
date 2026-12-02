@@ -323,3 +323,37 @@ class PrEntendible(unittest.TestCase):
         nucleo.git("commit", "-q", "-m", "b", cwd=self.raiz)
         self.assertFalse(nucleo.sin_cambios(self.t, self.raiz))
         nucleo.avisar.assert_not_called()
+
+
+class Destino(unittest.TestCase):
+    """Una tarea ya encaminada no se vuelve a pensar: la página manda, y si no, lo decidido la primera vez."""
+
+    def setUp(self):
+        from kumi import recepcion
+        self.r = recepcion
+        for nombre, valor in (("repos_conocidos", mock.Mock(return_value={"Omoikane": "D:/Omoikane"})),
+                              ("proyecto_de", mock.Mock(return_value="D:/Omoikane"))):
+            p = mock.patch.object(recepcion, nombre, valor)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_la_pagina_dice_oficina(self):
+        self.assertIsNone(self.r.destino_de({}, "Post del día 15\nKumi: oficina\n", None))
+        self.r.proyecto_de.assert_not_called()
+
+    def test_la_pagina_dice_el_repo_por_nombre(self):
+        self.assertEqual(self.r.destino_de({}, "destino: «omoikane»", None), "D:/Omoikane")
+        self.r.proyecto_de.assert_not_called()
+
+    def test_lo_decidido_la_primera_vez_se_repite(self):
+        self.assertIsNone(self.r.destino_de({}, "algo", {"destino": "oficina"}))
+        self.assertEqual(self.r.destino_de({}, "algo", {"destino": "D:/Omoikane"}), "D:/Omoikane")
+        self.r.proyecto_de.assert_not_called()
+
+    def test_sin_nada_decide_el_modelo(self):
+        self.assertEqual(self.r.destino_de({}, "algo", {"resultado": "pr_humana"}), "D:/Omoikane")
+        self.r.proyecto_de.assert_called_once()
+
+    def test_repo_desconocido_no_vale(self):
+        self.r.destino_de({}, "Kumi: D:/NoExiste", None)
+        self.r.proyecto_de.assert_called_once()
