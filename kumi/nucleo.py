@@ -403,6 +403,71 @@ def tarea_notion(t: dict) -> str | None:
     return None
 
 
+def primera_linea(texto: str, n: int = 90) -> str:
+    linea = next((x.strip() for x in (texto or "").splitlines() if x.strip()), "")
+    return linea if len(linea) <= n else linea[:n - 1].rstrip() + "…"
+
+
+def lo_que_hizo(t: dict) -> str:
+    """Lo que contaron las factorías que produjeron (su resumen), en el orden en que trabajaron."""
+    return "\n".join(p["resumen"].strip() for p in t.get("pasos", []) if p.get("papel") == "factoria" and p.get("resumen"))
+
+
+def sin_cambios(t: dict, obra: Path) -> bool:
+    """Si la factoría no cambió nada (p. ej. un encargo que hoy solo tocaba esperar), no hay nada que probar,
+    revisar ni publicar: la tarea acaba en «sin_cambios» con un aviso normal, sin tests ni PR."""
+    if (git("diff", "--name-only", f"{t['base']}...HEAD", cwd=obra, ok=True) or "").strip():
+        return False
+    t["estado"] = "sin_cambios"
+    log(t, "la factoría no cambió nada: sin tests, sin PR y sin publicar")
+    if str(obra).startswith(str(OBRAS)) and obra.exists():
+        git("worktree", "remove", "--force", str(obra), cwd=Path(t["raiz"]), ok=True)
+        if t.get("rama"):
+            git("branch", "-D", t["rama"], cwd=Path(t["raiz"]), ok=True)
+    guardar(t)
+    avisar(t, f"Sin cambios: {primera_linea(t['texto'])}",
+           "Kumi no ha cambiado nada en el código, así que no hay nada que revisar ni publicar.\n\n" + lo_que_hizo(t))
+    return True
+
+
+def motivo_llano(m: str) -> str:
+    """Los motivos de la puerta de riesgo, dichos para alguien que no ha leído el código de Kumi."""
+    if "receta de publicación" in m and "provisional" in m:
+        return ("Es de las primeras veces que Kumi publica en este proyecto y todavía no da por buena su forma de "
+                "publicarlo, así que no lo hace sin tu visto bueno.")
+    if m.startswith("riesgo nivel 2"):
+        return "Toca partes delicadas del proyecto (" + m.split(":", 1)[1].strip() + ")."
+    if "[blocking]" in m:
+        return "Hay decisiones tuyas pendientes que afectan a este cambio: " + m.split(":", 1)[-1].strip()
+    return m[:1].upper() + m[1:]
+
+
+def explicar_pr(t: dict, motivos: list[str]) -> str:
+    """El texto de una PR humana: qué se pidió, qué ha hecho Kumi, qué cambia, qué dicen las pruebas, por qué la ves y
+    qué puedes hacer. Pensado para leerse en el móvil sin abrir el diff."""
+    raiz = Path(t["raiz"])
+    rango = f"{t['base']}...{t['rama']}"
+    ficheros = [x for x in (git("diff", "--name-only", rango, cwd=raiz, ok=True) or "").splitlines() if x]
+    numeros = (git("diff", "--shortstat", rango, cwd=raiz, ok=True) or "").strip()
+    tests = [p for p in t.get("pasos", []) if p.get("papel") == "test"]
+    partes = [f"Qué pediste: {primera_linea(t['texto'], 300)}",
+              f"Qué ha hecho Kumi: {lo_que_hizo(t) or 'la factoría no dejó resumen.'}"]
+    if ficheros:
+        lista = "\n".join(f"- {f}" for f in ficheros[:10]) + (f"\n- y {len(ficheros) - 10} más" if len(ficheros) > 10 else "")
+        partes.append(f"Qué cambia ({numeros}):\n{lista}")
+    if tests:
+        malos = [p["nombre"] for p in tests if p.get("estado") != "ok"]
+        partes.append("Pruebas: " + (f"pasan las {len(tests)}." if not malos else "fallan " + ", ".join(malos) + "."))
+    partes.append("Por qué te la paso:\n" + "\n".join(f"- {motivo_llano(m)}" for m in motivos))
+    partes.append("Qué puedes hacer:\n"
+                  "- Aprobar: Kumi lo publica.\n"
+                  "- Pedir cambios: escribe qué quieres distinto en el resultado; Kumi rehace la tarea con eso.\n"
+                  "- Rechazar: se descarta sin publicar nada.")
+    partes.append(f"Desde el PC: kumi aprobar {t['id']} · kumi rechazar {t['id']} \"…\" · "
+                  f"diff: git -C \"{raiz}\" diff {rango}")
+    return "\n\n".join(partes)
+
+
 def datos_evento(t: dict, tipo: str) -> dict:
     """Lo que los canales con datos (la app) necesitan además del texto. En una PR humana, también el diff."""
     d = {"proyecto": Path(t["raiz"]).name, "rama": t.get("rama"), "tareaNotion": tarea_notion(t),
@@ -1239,7 +1304,9 @@ def _recorrer(t: dict) -> dict:
         if git("status", "--porcelain", cwd=obra):
             git("add", "-A", cwd=obra)
             git("commit", "-m", f"Kumi {t['id']}: cambios de la factoría", cwd=obra)
-        temprano = riesgo.evaluar(obra, t["base"], d["ruta"] + d.get("tambien_casan", []))
+        if sin_cambios(t, obra):
+            return t
+        temprano =riesgo.evaluar(obra, t["base"], d["ruta"] + d.get("tambien_casan", []))
         t["riesgo_temprano"] = temprano
         if temprano["nivel"] >= 2:
             refuerzo = [x for x in CFG.nivel2_tests if x in tests_reg and x not in d["tests"]]
@@ -1336,11 +1403,8 @@ def _recorrer(t: dict) -> dict:
         if canales.quiere_pr_github("pr_humana"):
             pr_github(t)
             guardar(t)
-        avisar(t, "PR humana: revisa y aprueba",
-               "\n".join(f"- {m}" for m in motivos_pr)
-               + f"\n\nRama `{t['rama']}`. Diff: `git -C \"{t['raiz']}\" diff {t['base']}...{t['rama']}`\n\n"
-               f"Aprobar: `kumi aprobar {t['id']}` · Pedir cambios: `kumi rechazar {t['id']} \"…\"`"
-               + ver_memoria(t["decision_pr"]), tipo="pr_humana")
+        avisar(t, f"Para revisar: {primera_linea(t['texto'])}", explicar_pr(t, motivos_pr) + ver_memoria(t["decision_pr"]),
+               tipo="pr_humana")
         return t
     return desplegar(t, factorias[d["ruta"][0]])
 

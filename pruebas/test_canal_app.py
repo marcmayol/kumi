@@ -271,3 +271,55 @@ class Oficina(ConCanal):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class PrEntendible(unittest.TestCase):
+    """Las PR humanas se tienen que entender en el móvil sin abrir el diff (Marc no entendía «rama X, diff Y»)."""
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.raiz = Path(d.name) / "repo"
+        self.raiz.mkdir()
+        for orden in (["init", "-q", "-b", "main"], ["config", "user.email", "k@k"], ["config", "user.name", "k"]):
+            nucleo.git(*orden, cwd=self.raiz)
+        (self.raiz / "a.txt").write_text("hola\n", encoding="utf-8")
+        nucleo.git("add", "-A", cwd=self.raiz)
+        nucleo.git("commit", "-q", "-m", "base", cwd=self.raiz)
+        nucleo.git("switch", "-q", "-c", "kumi/t1", cwd=self.raiz)
+        for nombre, valor in (("TAREAS", Path(d.name) / "tareas"), ("avisar", mock.Mock())):
+            p = mock.patch.object(nucleo, nombre, valor)
+            p.start()
+            self.addCleanup(p.stop)
+        (nucleo.TAREAS / "t1").mkdir(parents=True)
+        self.t = {"id": "t1", "estado": "produciendo", "raiz": str(self.raiz), "base": "main", "rama": "kumi/t1",
+                  "texto": "Pon el botón en rojo\n\nDetalles largos…", "padre": None,
+                  "pasos": [{"papel": "factoria", "nombre": "web", "estado": "ok", "resumen": "He puesto el botón rojo."},
+                            {"papel": "test", "nombre": "web", "estado": "ok", "resumen": "bien"},
+                            {"papel": "test", "nombre": "cyber", "estado": "fallo", "resumen": "mal"}]}
+
+    def test_explica_que_se_pidio_que_cambia_y_por_que(self):
+        (self.raiz / "boton.css").write_text("a{color:red}\n", encoding="utf-8")
+        nucleo.git("add", "-A", cwd=self.raiz)
+        nucleo.git("commit", "-q", "-m", "rojo", cwd=self.raiz)
+        texto = nucleo.explicar_pr(self.t, ["la receta de publicación (x.toml) es provisional"])
+        self.assertIn("Qué pediste: Pon el botón en rojo", texto)
+        self.assertIn("He puesto el botón rojo.", texto)
+        self.assertIn("- boton.css", texto)
+        self.assertIn("fallan cyber", texto)
+        self.assertIn("primeras veces que Kumi publica", texto)
+        self.assertNotIn("Detalles largos", texto)
+
+    def test_sin_cambios_no_hay_pr(self):
+        self.assertTrue(nucleo.sin_cambios(self.t, self.raiz))
+        self.assertEqual(self.t["estado"], "sin_cambios")
+        args = nucleo.avisar.call_args
+        self.assertIn("Sin cambios", args.args[1])
+        self.assertNotEqual(args.kwargs.get("tipo"), "pr_humana")
+
+    def test_con_cambios_sigue(self):
+        (self.raiz / "b.txt").write_text("x\n", encoding="utf-8")
+        nucleo.git("add", "-A", cwd=self.raiz)
+        nucleo.git("commit", "-q", "-m", "b", cwd=self.raiz)
+        self.assertFalse(nucleo.sin_cambios(self.t, self.raiz))
+        nucleo.avisar.assert_not_called()
