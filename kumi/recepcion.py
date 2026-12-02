@@ -252,8 +252,40 @@ def repos_conocidos() -> dict[str, str]:
     return out
 
 
+OFICINA = "oficina"
+DESTINO_EN_PAGINA = re.compile(r"(?im)^\s*(?:kumi|destino)\s*:\s*(.+?)\s*$")
+
+
+def destino_indicado(cuerpo: str, repos: dict[str, str]) -> str | None:
+    """Si la página dice adónde va («Kumi: oficina», «Kumi: Omoikane» o «Kumi: D:\\Omoikane»), no se piensa nada.
+    Devuelve OFICINA, la ruta del repo o None si no lo dice (o dice un repo que no se conoce)."""
+    m = DESTINO_EN_PAGINA.search(cuerpo or "")
+    if not m:
+        return None
+    v = m.group(1).strip().strip("`«»\"'")
+    if v.lower() == OFICINA:
+        return OFICINA
+    for nombre, ruta in repos.items():
+        if v.lower() in (nombre.lower(), ruta.lower()):
+            return ruta
+    return None
+
+
+def destino_de(item: dict, cuerpo: str, previa: dict | None) -> str | None:
+    """Adónde va una tarea, sin pensar si ya está decidido: lo que diga la página, si no lo que se decidió la primera
+    vez que se atendió (una tarea que vuelve cada día, como un post con fecha, va siempre al mismo sitio), y solo si
+    no hay nada de eso lo decide el modelo. Devuelve la ruta del repo, NUEVO o None (oficina)."""
+    repos = repos_conocidos()
+    fijo = destino_indicado(cuerpo, repos) or (previa or {}).get("destino")
+    if fijo == OFICINA:
+        return None
+    if fijo and fijo in repos.values():
+        return fijo
+    return proyecto_de(item, cuerpo)
+
+
 def proyecto_de(t: dict, cuerpo: str) -> str | None:
-    android = "android" in (t["titulo"] + cuerpo).lower()[:400]
+    android ="android" in (t["titulo"] + cuerpo).lower()[:400]
     if t["tipo"] == "ideas" and t.get("app") in APPS_ANDROID and android:
         return APPS_ANDROID[t["app"]]
     if t["tipo"] == "ideas" and t.get("app") in APPS:
@@ -263,7 +295,8 @@ def proyecto_de(t: dict, cuerpo: str) -> str | None:
     texto = kumi.consultar(
         f"Eres la recepción de Kumi, la megafactoría de software de {H}. Decide si esta tarea de Notion es un cambio "
         "de código en UNO de sus repos (y en cuál) o si es otra cosa (un post, una investigación, un trámite, "
-        "algo de varios repos a la vez o de un repo que no está en la lista).\n\n"
+        "algo de varios repos a la vez o de un repo que no está en la lista). Publicar un post, aunque hable de un "
+        "repo, NO es un cambio de código: es otra cosa.\n\n"
         f"Repos:\n{lista}\n\nTarea ({t['tipo']}, categoría {t.get('categoria') or t.get('app') or '-'}):\n{t['titulo']}\n\n"
         f"Página:\n{cuerpo[:3000] or '(vacía)'}\n\n"
         "Si lo que pide es CREAR un proyecto de software que aún no existe (una app, una web, una herramienta nueva), "
@@ -382,7 +415,7 @@ def megafactoria(item: dict, proyecto: str, cuerpo: str, previa: dict | None) ->
 def atender(item: dict, e: dict, simular: bool) -> None:
     intentos = e.setdefault(item["tipo"], {})
     cuerpo = contenido(item["id"])
-    proyecto = proyecto_de(item, cuerpo)
+    proyecto = destino_de(item, cuerpo, intentos.get(item["id"]))
     destino = ("megafactoría (proyecto nuevo)" if proyecto == NUEVO else f"megafactoría ({proyecto})") if proyecto else "oficina"
     log(f"toca [{item['tipo']}]: {item['titulo'][:110]} ({item['estado']}) → {destino}")
     if simular:
@@ -393,7 +426,8 @@ def atender(item: dict, e: dict, simular: bool) -> None:
     if proyecto:
         est, t = megafactoria(item, proyecto, cuerpo, intentos.get(item["id"]))
         anotar(item["id"], resumen_kumi(t))
-        registro.update(resultado=est, tarea_kumi=t["id"])
+        # Se recuerda adónde fue (el repo creado, si era un proyecto nuevo) para no volver a decidirlo.
+        registro.update(resultado=est, tarea_kumi=t["id"], destino=t["raiz"] if proyecto == NUEVO else proyecto)
         # Tareas: «Listo» si se publicó. Ideas: se quedan «En progreso» hasta que el humano las pase a «Listo».
         if item["tipo"] == "tareas" and est == "publicada":
             poner_estado(item["id"], "Listo")
@@ -405,7 +439,7 @@ def atender(item: dict, e: dict, simular: bool) -> None:
             poner_estado(item["id"], valor)
             log(f"→ {valor}: {resumen[:300]}")
         avisar_oficina(item, valor, resumen)
-        registro["resultado"] = valor
+        registro.update(resultado=valor, destino=OFICINA)
     registro["editada"] = _notion("GET", f"pages/{item['id']}")["last_edited_time"]
     with bloqueo():                          # otros procesos escriben a la vez: solo se toca su entrada
         e = estado()
