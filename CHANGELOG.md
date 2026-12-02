@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Human PRs explain themselves in plain words, readable on a phone: what was asked, what Kumi did, which files change, how the tests went, why it needs you and what each answer does. The title is the task, not «PR humana».
+- A task whose factory changes nothing ends as `sin_cambios` with a normal notice: no tests, no PR, no publishing, and its worktree and branch are removed.
+
 - `app` channel: the `vista` answer (seen in the app) is marked as collected instead of retried forever, and a channel with no `base` or key stays off without reporting failures.
 
 - Fixed: the publishing recipe that Kumi detects and saves as TOML wrote `code = null` for projects with a version but no version code (Cargo, npm…). TOML has no null, so the recipe could not be read back and the task failed when publishing. Keys without a value are now left out. First unit tests, in `pruebas/` (`uv run python -m unittest discover -s pruebas`).
